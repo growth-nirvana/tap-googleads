@@ -44,3 +44,13 @@ class TestStartDatesByCustomer(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLookbackDays(unittest.TestCase):
+    def test_without_start_date_lookback_days_sets_it(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        tap = TapGoogleAds(config={"client_id": "c", "client_secret": "s", "refresh_token": "r", "developer_token": "d", "lookback_days": 90})
+        self.assertEqual(tap.config["start_date"], (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat())
+        tap = TapGoogleAds(config={"client_id": "c", "client_secret": "s", "refresh_token": "r", "developer_token": "d"})
+        self.assertEqual(tap.config["start_date"], (datetime.now(timezone.utc).date() - timedelta(days=30)).isoformat())

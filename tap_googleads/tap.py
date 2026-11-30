@@ -202,8 +202,9 @@ class TapGoogleAds(Tap):
         th.Property(
             "start_date",
             th.DateType,
+            # No schema default: the SDK fills defaults into the config, which made lookback_days
+            # unreachable (every run started 30 days back). __init__ applies lookback_days.
             description="ISO start date for all of the streams that use date-based filtering. If not provided, defaults to lookback_days before the current day.",
-            default=_start_date.isoformat(),
         ),
         th.Property(
             "start_dates_by_customer",
@@ -228,7 +229,7 @@ class TapGoogleAds(Tap):
         super().__init__(*args, **kwargs)
         if "start_date" not in self.config:
             lookback_days = self.config.get("lookback_days", 30)
-            self.config["start_date"] = (datetime.now(timezone.utc).date() - timedelta(days=lookback_days)).isoformat()
+            self._config["start_date"] = (datetime.now(timezone.utc).date() - timedelta(days=lookback_days)).isoformat()
 
     def setup_mapper(self):
         self._config.setdefault("flattening_enabled", True)
