@@ -22,6 +22,32 @@ from singer_sdk.helpers._typing import (
 from singer_sdk.helpers._util import utc_now
 
 
+def lift_deep_properties(record: dict, schema: dict, max_depth: int) -> dict:
+    """Copy nested values the flattener would lose onto their flattened schema names.
+
+    The SDK flattens a record only `max_depth` levels down; anything deeper becomes one JSON
+    string named after the level it stopped at (adGroupAd__ad__responsiveSearchAd). Schemas here
+    declare the deeper names (adGroupAd__ad__responsiveSearchAd__path1), so that string matched no
+    property and was dropped: those columns always loaded null. For every declared property more
+    than `max_depth` levels down, read its value from the nested record and set it on the record's
+    top level under the declared name, where the flattener keeps it as is (lists and objects as
+    JSON strings, like the shallower ones).
+    """
+    for name in (schema or {}).get("properties", {}):
+        parts = name.split("__")
+        if len(parts) <= max_depth + 1 or name in record:
+            continue
+        node: t.Any = record
+        for part in parts:
+            if not isinstance(node, dict) or part not in node:
+                node = None
+                break
+            node = node[part]
+        if node is not None:
+            record[name] = node
+    return record
+
+
 class ResumableAPIError(Exception):
     def __init__(self, message: str, response: requests.Response) -> None:
         super().__init__(message)
@@ -286,7 +312,11 @@ class GoogleAdsStream(RESTStream):
         """
         # Add run_id to every record
         record['run_id'] = self.run_id
-        
+        if self.config.get("flattening_enabled"):
+            lift_deep_properties(
+                record, self.schema, int(self.config.get("flattening_max_depth") or 0)
+            )
+
         for stream_map in self.stream_maps:
             mapped_record = stream_map.transform(record)
             pop_deselected_record_properties(mapped_record, self.schema, self.mask, self.logger)
