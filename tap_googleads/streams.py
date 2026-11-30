@@ -1304,6 +1304,137 @@ class ResponsiveSearchAdAssetStream(ReportsStream):
     replication_key = None
     schema_filepath = SCHEMAS_DIR / "responsive_search_ad_assets.json"
 
+
+# An RSA's text assets as the ad lists them (AdTextAsset), by the asset view's field type.
+_RSA_TEXT_LISTS = {"HEADLINE": "headlines", "DESCRIPTION": "descriptions"}
+
+
+class AdAssetReportStream(ReportsStream):
+    """Each asset of each ad by day, with its metrics (ad_group_ad_asset_view, segments.date).
+
+    One row per customer, ad group, ad, asset, field type and day the asset served. The view's
+    own performance_label is NOT_APPLICABLE for responsive search ads (API v26), so an RSA's text
+    assets also carry the label and position the ad itself lists them with
+    (ad_group_ad.ad.responsive_search_ad.headlines / descriptions): assetPerformanceLabel and
+    assetIndex (0-based), read once per customer for the ads that served in the window.
+    """
+
+    @property
+    def gaql(self):
+        return f"""
+        SELECT
+            customer.id,
+            campaign.id,
+            ad_group.id,
+            ad_group_ad.ad.id,
+            ad_group_ad.ad.type,
+            ad_group_ad_asset_view.asset,
+            ad_group_ad_asset_view.field_type,
+            ad_group_ad_asset_view.pinned_field,
+            ad_group_ad_asset_view.enabled,
+            ad_group_ad_asset_view.performance_label,
+            ad_group_ad_asset_view.source,
+            ad_group_ad_asset_view.policy_summary,
+            asset.id,
+            asset.type,
+            asset.name,
+            asset.text_asset.text,
+            asset.image_asset.full_size.url,
+            asset.youtube_video_asset.youtube_video_id,
+            asset.youtube_video_asset.youtube_video_title,
+            metrics.impressions,
+            metrics.clicks,
+            metrics.cost_micros,
+            metrics.conversions,
+            metrics.conversions_value,
+            metrics.all_conversions,
+            metrics.all_conversions_value,
+            metrics.view_through_conversions,
+            metrics.interactions,
+            metrics.engagements,
+            metrics.video_trueview_views,
+            segments.date
+        FROM ad_group_ad_asset_view
+        WHERE segments.date >= {self.start_date} and segments.date <= {self.end_date}
+        """
+
+    @property
+    def rsa_text_assets_gaql(self):
+        # segments.date only filters (the ads that served in the window): one row per ad.
+        return f"""
+        SELECT
+            ad_group.id,
+            ad_group_ad.ad.id,
+            ad_group_ad.ad.responsive_search_ad.headlines,
+            ad_group_ad.ad.responsive_search_ad.descriptions
+        FROM ad_group_ad
+        WHERE ad_group_ad.ad.type = 'RESPONSIVE_SEARCH_AD'
+            AND metrics.impressions > 0
+            AND segments.date >= {self.start_date} and segments.date <= {self.end_date}
+        """
+
+    records_jsonpath = "$.results[*]"
+    name = "stream_ad_asset_report"
+    primary_keys = [
+        "customer__id",
+        "adGroup__id",
+        "adGroupAd__ad__id",
+        "adGroupAdAssetView__asset",
+        "adGroupAdAssetView__fieldType",
+        "segments__date",
+    ]
+    replication_key = None
+    schema_filepath = SCHEMAS_DIR / "ad_asset_report.json"
+
+    def _search(self, context, query: str) -> Iterable[Dict[str, Any]]:
+        """Every row of one GAQL query for the context's customer, page by page."""
+        customer_id = _sanitise_customer_id(str(context["customer_id"]))
+        url = f"{self.url_base}/customers/{customer_id}/googleAds:search"
+        headers = dict(self.http_headers)
+        login_customer_id = self.get_login_customer_id(context)
+        if login_customer_id:
+            headers["login-customer-id"] = login_customer_id
+        body: Dict[str, Any] = {"query": query}
+        while True:
+            prepared = self.build_prepared_request(method="POST", url=url, headers=headers, json=body)
+            page = self._request(prepared, context).json()
+            yield from page.get("results", [])
+            token = page.get("nextPageToken")
+            if not token:
+                return
+            body = {"query": query, "pageToken": token}
+
+    def rsa_text_assets(self, context) -> Dict[tuple, Dict[str, Any]]:
+        """(ad group id, ad id, field type, text) -> {"label", "index"} for the customer's RSAs."""
+        found: Dict[tuple, Dict[str, Any]] = {}
+        for row in self._search(context, self.rsa_text_assets_gaql):
+            ad_group_id = str((row.get("adGroup") or {}).get("id"))
+            ad = (row.get("adGroupAd") or {}).get("ad") or {}
+            rsa = ad.get("responsiveSearchAd") or {}
+            for field_type, key in _RSA_TEXT_LISTS.items():
+                for index, text_asset in enumerate(rsa.get(key) or []):
+                    found[(ad_group_id, str(ad.get("id")), field_type, text_asset.get("text"))] = {
+                        "label": text_asset.get("assetPerformanceLabel"),
+                        "index": index,
+                    }
+        return found
+
+    def get_records(self, context):
+        labels = self.rsa_text_assets(context) if context and context.get("customer_id") else {}
+        for record in super().get_records(context):
+            view = record.get("adGroupAdAssetView") or {}
+            key = (
+                str((record.get("adGroup") or {}).get("id")),
+                str(((record.get("adGroupAd") or {}).get("ad") or {}).get("id")),
+                view.get("fieldType"),
+                ((record.get("asset") or {}).get("textAsset") or {}).get("text"),
+            )
+            found = labels.get(key) or {}
+            record["assetPerformanceLabel"] = found.get("label")
+            record["assetIndex"] = found.get("index")
+            yield record
+
+
 class SearchQueryReportStream(ReportsStream):
     """Define custom stream for search query reporting."""
 
