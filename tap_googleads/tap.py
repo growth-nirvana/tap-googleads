@@ -206,6 +206,11 @@ class TapGoogleAds(Tap):
             default=_start_date.isoformat(),
         ),
         th.Property(
+            "start_dates_by_customer",
+            th.ObjectType(additional_properties=th.DateType),
+            description="Per customer id, an ISO start date that replaces start_date for that customer's reports (e.g. a 90-day conversion window). Others use start_date.",
+        ),
+        th.Property(
             "end_date",
             th.DateType,
             description="ISO end date for all of the streams that use date-based filtering. Defaults to the current day.",
