@@ -1,0 +1,46 @@
+{
+  "type": "object",
+  "properties": {
+    "customer__id": {"type": ["string", "null"]},
+    "campaign__id": {"type": ["string", "null"]},
+    "adGroup__id": {"type": ["string", "null"]},
+    "adGroupAd__ad__id": {"type": ["string", "null"]},
+    "adGroupAd__ad__type": {"type": ["string", "null"]},
+    "adGroupAdAssetView__asset": {"type": ["string", "null"]},
+    "adGroupAdAssetView__fieldType": {"type": ["string", "null"]},
+    "adGroupAdAssetView__pinnedField": {"type": ["string", "null"]},
+    "adGroupAdAssetView__enabled": {"type": ["boolean", "null"]},
+    "adGroupAdAssetView__performanceLabel": {"type": ["string", "null"]},
+    "adGroupAdAssetView__source": {"type": ["string", "null"]},
+    "adGroupAdAssetView__policySummary__reviewStatus": {"type": ["string", "null"]},
+    "adGroupAdAssetView__policySummary__approvalStatus": {"type": ["string", "null"]},
+    "asset__id": {"type": ["string", "null"]},
+    "asset__type": {"type": ["string", "null"]},
+    "asset__name": {"type": ["string", "null"]},
+    "asset__textAsset__text": {"type": ["string", "null"]},
+    "asset__imageAsset__fullSize__url": {"type": ["string", "null"]},
+    "asset__youtubeVideoAsset__youtubeVideoId": {"type": ["string", "null"]},
+    "asset__youtubeVideoAsset__youtubeVideoTitle": {"type": ["string", "null"]},
+    "assetPerformanceLabel": {
+      "type": ["string", "null"],
+      "description": "Responsive search ads: the text asset's performance label as the ad lists it (ad_group_ad.ad.responsive_search_ad headlines/descriptions asset_performance_label)"
+    },
+    "assetIndex": {
+      "type": ["integer", "null"],
+      "description": "Responsive search ads: the text asset's 0-based position in the ad's headlines or descriptions"
+    },
+    "metrics__impressions": {"type": ["string", "null"]},
+    "metrics__clicks": {"type": ["string", "null"]},
+    "metrics__costMicros": {"type": ["string", "null"]},
+    "metrics__conversions": {"type": ["number", "null"]},
+    "metrics__conversionsValue": {"type": ["number", "null"]},
+    "metrics__allConversions": {"type": ["number", "null"]},
+    "metrics__allConversionsValue": {"type": ["number", "null"]},
+    "metrics__viewThroughConversions": {"type": ["string", "null"]},
+    "metrics__interactions": {"type": ["string", "null"]},
+    "metrics__engagements": {"type": ["string", "null"]},
+    "metrics__videoTrueviewViews": {"type": ["string", "null"]},
+    "segments__date": {"type": ["string", "null"], "format": "date"},
+    "run_id": {"type": ["integer", "null"], "description": "Unique identifier for this tap run"}
+  }
+}
