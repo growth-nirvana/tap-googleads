@@ -176,9 +176,13 @@ class GoogleAdsStream(RESTStream):
             params["order_by"] = self.replication_key
         return params
 
+    # The customer whose records are being read (start_dates_by_customer): partitions run one at a time.
+    _date_customer: Optional[str] = None
+
     def get_records(self, context):
         """Get records from the stream."""
         self.logger.debug("Starting get_records for stream: %s", self.name)
+        self._date_customer = _sanitise_customer_id(str(context["customer_id"])) if context and context.get("customer_id") else None
         try:
             for record in super().get_records(context):
                 yield record
@@ -199,24 +203,29 @@ class GoogleAdsStream(RESTStream):
         path = "/customers/{customer_id}/googleAds:search?query="
         return path + self.gaql
 
-    @cached_property
-    def start_date(self):
+    def _start_value(self) -> datetime:
+        """The first day for the customer being read: start_dates_by_customer[customer_id] when set
+        (an account re-read further back for its own conversion window), else start_date."""
+        by_customer = self.config.get("start_dates_by_customer") or {}
+        raw = by_customer.get(self._date_customer) if self._date_customer else None
+        raw = raw or self.config["start_date"]
         try:
-            return datetime.fromisoformat(self.config["start_date"]).strftime(r"'%Y-%m-%d'")
+            return datetime.fromisoformat(str(raw))
         except Exception:
-            return datetime.strptime(self.config["start_date"], "%Y-%m-%dT%H:%M:%SZ").strftime(r"'%Y-%m-%d'")
+            return datetime.strptime(str(raw), "%Y-%m-%dT%H:%M:%SZ")
+
+    @property
+    def start_date(self):
+        return self._start_value().strftime(r"'%Y-%m-%d'")
 
     @cached_property
     def end_date(self):
         return parse(self.config["end_date"]).strftime(r"'%Y-%m-%d'") if self.config.get("end_date") else datetime.now().strftime(r"'%Y-%m-%d'")
 
-    @cached_property
+    @property
     def week_start_date(self):
         """Convert start_date to the Monday of that week for weekly reporting."""
-        try:
-            start_date = datetime.fromisoformat(self.config["start_date"])
-        except Exception:
-            start_date = datetime.strptime(self.config["start_date"], "%Y-%m-%dT%H:%M:%SZ")
+        start_date = self._start_value()
         # Get the Monday of the week containing start_date
         monday = start_date - timedelta(days=start_date.weekday())
         return monday.strftime(r"'%Y-%m-%d'")
@@ -229,13 +238,10 @@ class GoogleAdsStream(RESTStream):
         monday = end_date - timedelta(days=end_date.weekday())
         return monday.strftime(r"'%Y-%m-%d'")
 
-    @cached_property
+    @property
     def month_start_date(self):
         """Convert start_date to the first day of that month for monthly reporting."""
-        try:
-            start_date = datetime.fromisoformat(self.config["start_date"])
-        except Exception:
-            start_date = datetime.strptime(self.config["start_date"], "%Y-%m-%dT%H:%M:%SZ")
+        start_date = self._start_value()
         # Get the first day of the month
         first_day = start_date.replace(day=1)
         return first_day.strftime(r"'%Y-%m-%d'")
