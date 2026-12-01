@@ -26,6 +26,7 @@ from tap_googleads.streams import (
     CampaignStatsStream,
     CampaignsStream,
     CampaignReportsStream,
+    ChangeEventStream,
     CampaignReportCustomConversionsStream,
     CampaignReportByMonthStream,
     CampaignReportByHourStream,
@@ -95,6 +96,7 @@ STREAM_TYPES = [
     CampaignReportByMonthStream,
     CampaignReportByHourStream,
     CampaignsStream,
+    ChangeEventStream,
     CityReportStream,
     CityReportCustomConversionsStream,
     ClickViewReportStream,
@@ -220,6 +222,19 @@ class TapGoogleAds(Tap):
             th.DateType,
             description="ISO end date for all of the streams that use date-based filtering. Defaults to the current day.",
             default=_end_date.isoformat(),
+        ),
+        th.Property(
+            "stream_windows",
+            th.ObjectType(additional_properties=th.ObjectType(
+                th.Property("start_date", th.DateType),
+                th.Property("end_date", th.DateType),
+            )),
+            description="Per stream, its own window (start_date, end_date) instead of start_date / end_date: set by the runner from the stream's sync policy (stream_change_event: a rolling window, clamped to change_event's 30 days).",
+        ),
+        th.Property(
+            "stream_since",
+            th.ObjectType(additional_properties=th.DateType),
+            description="Per stream, read only what changed since this day (stream_ad: ads named by change events or with impressions since then). Missing: the stream is read whole.",
         ),
         th.Property(
             "enable_click_view_report_stream",
