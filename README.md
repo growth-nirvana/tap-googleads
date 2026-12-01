@@ -54,6 +54,14 @@ Optional settings:
 - `start_date` (default: 90 days before the current date)
 - `end_date` (default: the current date)
 - `enable_click_view_report_stream` (default: `false`)
+- `stream_windows`: per stream, its own `start_date` / `end_date` instead of the ones above (set by a runner from the stream's sync policy)
+- `stream_since`: per stream, a day; the stream reads only what changed since then (`stream_ad`)
+
+#### `stream_change_event`
+The accounts' change history (`change_event`): one row per change, keyed by `changeEvent__resourceName`, with who made it (`user_email`, `client_type`), when (`change_date_time`, the account's time; `customer__timeZone`), what (`change_resource_type`, `change_resource_name`, `resource_change_operation`, `changed_fields`) and from what to what (`old_resource`, `new_resource`, as JSON), plus the campaign, ad group and asset resource names and their ids (`campaign_id`, `ad_group_id`, `ad_id`, `asset_id`). Google keeps 30 days and returns at most 10,000 rows a query: the stream reads its `stream_windows` window (default: the last 29 days), clamped to the last 29 days whatever it is given, paging by time.
+
+#### `stream_ad` changes only
+With `stream_since.stream_ad` set to a day, each customer's ads are read only when a change event names the ad or the ad group ad (`AD`, `AD_GROUP_AD`) since that day, or the ad had impressions since that day. A day past change_event's 30 days, or a change listing that fails, reads the customer's ads whole.
 
 Config for settings that refer to a customer ID should be provided as a string comprising of 10 numeric characters (e.g. `123-456-7890` or `1234567890`).
 

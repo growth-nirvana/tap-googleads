@@ -223,17 +223,47 @@ class GoogleAdsStream(RESTStream):
     def gaql(self):
         raise NotImplementedError
 
+    # The query goes in the request body; streams whose queries can be long (IN lists of ids) leave
+    # it out of the URL too.
+    query_in_url: bool = True
+    # A query run instead of gaql (search()), while set.
+    _query_override: Optional[str] = None
+
     @property
     def path(self) -> str:
         # Paramas
-        path = "/customers/{customer_id}/googleAds:search?query="
-        return path + self.gaql
+        path = "/customers/{customer_id}/googleAds:search"
+        if not self.query_in_url:
+            return path
+        return path + "?query=" + self.current_query()
+
+    def current_query(self) -> str:
+        return self._query_override if self._query_override is not None else self.gaql
+
+    def search(self, context: Optional[dict], query: str):
+        """The raw rows of one GAQL query for the context's customer, every page (records_jsonpath
+        rows, before post_process). Errors raise as for the stream's own query."""
+        saved = self._query_override
+        self._query_override = query
+        try:
+            yield from self.request_records(context)
+        finally:
+            self._query_override = saved
+
+    def stream_window(self) -> Dict[str, Any]:
+        """This stream's own window from the runner (config stream_windows[<stream>]: start_date,
+        end_date), or {}. A stream with one ignores start_date, end_date and start_dates_by_customer:
+        the runner set it from the stream's sync policy (e.g. a rolling window of the last N days)."""
+        return dict((self.config.get("stream_windows") or {}).get(self.name) or {})
 
     def _start_value(self) -> datetime:
-        """The first day for the customer being read: start_dates_by_customer[customer_id] when set
-        (an account re-read further back for its own conversion window), else start_date."""
+        """The first day for the customer being read: the stream's own window when the runner gave
+        one, else start_dates_by_customer[customer_id] when set (an account re-read further back
+        for its own conversion window), else start_date."""
         by_customer = self.config.get("start_dates_by_customer") or {}
-        raw = by_customer.get(self._date_customer) if self._date_customer else None
+        raw = self.stream_window().get("start_date")
+        if not raw:
+            raw = by_customer.get(self._date_customer) if self._date_customer else None
         raw = raw or self.config["start_date"]
         try:
             return datetime.fromisoformat(str(raw))
@@ -244,9 +274,13 @@ class GoogleAdsStream(RESTStream):
     def start_date(self):
         return self._start_value().strftime(r"'%Y-%m-%d'")
 
+    def _end_raw(self) -> Optional[str]:
+        return self.stream_window().get("end_date") or self.config.get("end_date")
+
     @cached_property
     def end_date(self):
-        return parse(self.config["end_date"]).strftime(r"'%Y-%m-%d'") if self.config.get("end_date") else datetime.now().strftime(r"'%Y-%m-%d'")
+        raw = self._end_raw()
+        return parse(raw).strftime(r"'%Y-%m-%d'") if raw else datetime.now().strftime(r"'%Y-%m-%d'")
 
     @property
     def week_start_date(self):
@@ -259,7 +293,7 @@ class GoogleAdsStream(RESTStream):
     @cached_property
     def week_end_date(self):
         """Convert end_date to the Monday of that week for weekly reporting."""
-        end_date = parse(self.config["end_date"]) if self.config.get("end_date") else datetime.now()
+        end_date = parse(self._end_raw()) if self._end_raw() else datetime.now()
         # Get the Monday of the week containing end_date
         monday = end_date - timedelta(days=end_date.weekday())
         return monday.strftime(r"'%Y-%m-%d'")
@@ -275,7 +309,7 @@ class GoogleAdsStream(RESTStream):
     @cached_property
     def month_end_date(self):
         """Convert end_date to the first day of that month for monthly reporting."""
-        end_date = parse(self.config["end_date"]) if self.config.get("end_date") else datetime.now()
+        end_date = parse(self._end_raw()) if self._end_raw() else datetime.now()
         # Get the first day of the month
         first_day = end_date.replace(day=1)
         return first_day.strftime(r"'%Y-%m-%d'")
@@ -348,7 +382,7 @@ class GoogleAdsStream(RESTStream):
         """
         if hasattr(self, 'path') and 'googleAds:search' in self.path:
             try:
-                return {"query": self.gaql}
+                return {"query": self.current_query()}
             except NotImplementedError:
                 return None
         return None
@@ -368,7 +402,7 @@ class GoogleAdsStream(RESTStream):
             )
             if hasattr(self, "path") and "googleAds:search" in self.path:
                 try:
-                    self.logger.debug("GAQL query: %s", self.gaql)
+                    self.logger.debug("GAQL query: %s", self.current_query())
                 except NotImplementedError:
                     pass
         try:

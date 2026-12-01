@@ -1,0 +1,137 @@
+{
+  "type": "object",
+  "properties": {
+    "customer_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "customer__id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "customer__resourceName": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "customer__timeZone": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__resourceName": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__changeDateTime": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__changeResourceType": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__changeResourceName": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__clientType": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__userEmail": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__resourceChangeOperation": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__changedFields": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__oldResource": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__newResource": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__campaign": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__adGroup": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changeEvent__asset": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "campaign_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ad_group_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ad_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "asset_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "run_id": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  }
+}

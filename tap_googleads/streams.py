@@ -6,7 +6,9 @@ import copy
 import datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
+import json
+import re
 
 from singer_sdk import typing as th  # JSON Schema typing helpers
 
@@ -89,6 +91,91 @@ def _resolve_ad_description(ad: Dict[str, Any]):
         return description
     legacy_responsive_display_ad = ad.get("legacyResponsiveDisplayAd") or {}
     return legacy_responsive_display_ad.get("description")
+
+
+# change_event keeps 30 days, counted by the account's own date: a query whose first day is 30 days
+# back fails ("The requested start date is too old"). The oldest day asked for is 28 days before
+# today in UTC, so the window (29 days, today included) holds in every time zone.
+CHANGE_EVENT_MAX_DAYS = 29
+# change_event needs a LIMIT, 10,000 at most: pages are cut by time instead of page tokens.
+CHANGE_EVENT_LIMIT = 10000
+
+
+def change_event_oldest_day(today: Optional[datetime.date] = None) -> datetime.date:
+    today = today or datetime.datetime.now(datetime.timezone.utc).date()
+    return today - datetime.timedelta(days=CHANGE_EVENT_MAX_DAYS - 1)
+
+
+def _next_moment(moment: str) -> str:
+    """change_date_time one microsecond later ("YYYY-MM-DD HH:MM:SS[.ffffff]")."""
+    fmt = "%Y-%m-%d %H:%M:%S.%f" if "." in moment else "%Y-%m-%d %H:%M:%S"
+    later = datetime.datetime.strptime(moment, fmt) + datetime.timedelta(microseconds=1)
+    return later.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def change_events(stream, context, start: datetime.date, end: Optional[datetime.date], *, fields: List[str],
+                  resource_types: Optional[List[str]] = None, limit: int = CHANGE_EVENT_LIMIT):
+    """Every change event of the context's customer from `start` to `end` (days, the account's own
+    time; end None: today), oldest first, each once. The first day is clamped to the oldest day
+    change_event keeps. Each query takes at most `limit` rows ordered by change_date_time; the
+    next starts at the last row's moment (rows seen are skipped), and a page whose rows all share
+    one moment moves past it, so paging always ends."""
+    oldest = change_event_oldest_day()
+    if start < oldest:
+        start = oldest
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    # The account's today may be UTC's tomorrow: the window ends with the day after.
+    last = min(end, today) if end else today
+    upper = (last + datetime.timedelta(days=1)).isoformat() + " 23:59:59.999999" if last >= today else last.isoformat() + " 23:59:59.999999"
+    lower = start.isoformat() + " 00:00:00.000000"
+    if "change_event.resource_name" not in fields or "change_event.change_date_time" not in fields:
+        raise ValueError("change_events needs change_event.resource_name and change_event.change_date_time")
+    types = ""
+    if resource_types:
+        types = " AND change_event.change_resource_type IN (" + ", ".join(f"'{t}'" for t in resource_types) + ")"
+    seen = set()
+    while True:
+        query = (
+            f"SELECT {', '.join(fields)} FROM change_event "
+            f"WHERE change_event.change_date_time >= '{lower}' AND change_event.change_date_time <= '{upper}'{types} "
+            f"ORDER BY change_event.change_date_time LIMIT {limit}"
+        )
+        rows = list(stream.search(context, query))
+        for row in rows:
+            name = (row.get("changeEvent") or {}).get("resourceName")
+            if name in seen:
+                continue
+            seen.add(name)
+            yield row
+        if len(rows) < limit:
+            return
+        first = (rows[0].get("changeEvent") or {}).get("changeDateTime")
+        newest = (rows[-1].get("changeEvent") or {}).get("changeDateTime")
+        if not newest:
+            return
+        if newest == first:
+            stream.logger.warning("%s: %d change events at one moment; moving past it", stream.name, len(rows))
+            lower = _next_moment(newest)
+        else:
+            lower = newest
+
+
+_AD_ID = re.compile(r"/(?:ads|adGroupAds)/(?:\d+~)?(\d+)$")
+_ID_AT_END = re.compile(r"/(?:[^/~]+~)?([^/~]+)$")
+
+
+def ad_id_of(resource_name: Optional[str]) -> Optional[str]:
+    """The ad id in customers/C/ads/AD or customers/C/adGroupAds/AG~AD, else None."""
+    match = _AD_ID.search(resource_name or "")
+    return match.group(1) if match else None
+
+
+def last_id_of(resource_name: Optional[str]) -> Optional[str]:
+    """The last id of a resource name: customers/C/campaigns/123 -> 123, .../adGroupAds/AG~AD -> AD."""
+    if not resource_name:
+        return None
+    match = _ID_AT_END.search(resource_name)
+    return match.group(1) if match else None
 
 
 class AccessibleCustomers(GoogleAdsStream):
@@ -1748,8 +1835,21 @@ class KeywordReportCustomConversionsStream(ReportsStream):
     schema_filepath = SCHEMAS_DIR / "keyword_report_custom_conversions.json"
 
 class AdStream(ReportsStream):
-    """Stream for basic ad information from Google Ads."""
-    
+    """Stream for basic ad information from Google Ads.
+
+    Every ad (ad_group_ad) of the customer, or, when the runner sends stream_since[stream_ad] (a
+    day: its last sync less an overlap), only the ads that may have changed since: those named by a
+    change event on the ad or the ad group ad (change_event, AD / AD_GROUP_AD) since that day, and
+    those that had impressions since that day. The runner merges them into the table by key and
+    re-reads every ad on its own schedule (a weekly full refresh). A customer whose change events
+    can't be read (the day is past change_event's 30-day limit, or the query fails) is read whole.
+    """
+
+    # IN lists of ad ids are long: the query goes in the request body only.
+    query_in_url = False
+    # Ad ids per query of changed ads.
+    IDS_PER_QUERY = 1000
+
     @property
     def gaql(self):
         query = """
@@ -1776,6 +1876,159 @@ class AdStream(ReportsStream):
     primary_keys = ["customer__id", "adGroupAd__ad__id", "adGroup__id"]
     replication_key = None
     schema_filepath = SCHEMAS_DIR / "ad.json"
+
+    def since(self) -> Optional[datetime.date]:
+        """The day the runner asks for changes since (config stream_since[stream_ad]), or None: every ad."""
+        raw = (self.config.get("stream_since") or {}).get(self.name)
+        if not raw:
+            return None
+        try:
+            return datetime.date.fromisoformat(str(raw)[:10])
+        except ValueError:
+            self.logger.warning("stream_ad: stream_since %r is not a day; reading every ad", raw)
+            return None
+
+    def get_records(self, context):
+        since = self.since()
+        if since is None or not context or not context.get("customer_id"):
+            yield from super().get_records(context)
+            return
+        customer = _sanitise_customer_id(str(context["customer_id"]))
+        oldest = change_event_oldest_day()
+        if since < oldest:
+            self.logger.info("stream_ad: customer %s: changes since %s are past change_event's limit; reading every ad", customer, since)
+            yield from super().get_records(context)
+            return
+        try:
+            changed = self._changed_ad_ids(context, since)
+            served = self._served_ad_ids(context, since)
+        except Exception as exc:  # noqa: BLE001 - any failure: read the customer whole instead
+            self.logger.warning("stream_ad: customer %s: could not list changed ads (%s); reading every ad", customer, type(exc).__name__)
+            yield from super().get_records(context)
+            return
+        ids = sorted(changed | served, key=int)
+        self.logger.info(
+            "stream_ad: customer %s: %d ads changed or served since %s (%d changed, %d served)",
+            customer, len(ids), since, len(changed), len(served),
+        )
+        base = self.gaql
+        for start in range(0, len(ids), self.IDS_PER_QUERY):
+            chunk = ids[start:start + self.IDS_PER_QUERY]
+            self._query_override = base + f" WHERE ad_group_ad.ad.id IN ({', '.join(chunk)})"
+            try:
+                yield from super().get_records(context)
+            finally:
+                self._query_override = None
+
+    def _changed_ad_ids(self, context, since: datetime.date) -> set:
+        ids = set()
+        for row in change_events(
+            self, context, since, None,
+            fields=["change_event.resource_name", "change_event.change_date_time", "change_event.change_resource_name"],
+            resource_types=["AD", "AD_GROUP_AD"],
+        ):
+            ad_id = ad_id_of((row.get("changeEvent") or {}).get("changeResourceName"))
+            if ad_id:
+                ids.add(ad_id)
+        return ids
+
+    def _served_ad_ids(self, context, since: datetime.date) -> set:
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        query = (
+            "SELECT ad_group_ad.ad.id FROM ad_group_ad "
+            f"WHERE segments.date >= '{since.isoformat()}' AND segments.date <= '{today.isoformat()}' AND metrics.impressions > 0"
+        )
+        return {
+            str(((row.get("adGroupAd") or {}).get("ad") or {}).get("id"))
+            for row in self.search(context, query)
+            if ((row.get("adGroupAd") or {}).get("ad") or {}).get("id")
+        }
+
+class ChangeEventStream(ReportsStream):
+    """Who changed what, when, from what to what: the account's change history (change_event).
+
+    One row per change event (change_event.resource_name, unique). Google keeps 30 days and
+    answers at most 10,000 rows a query, so the stream reads its own window (the runner's
+    stream_windows[stream_change_event], else the last 29 days), clamped to the last 29 days
+    whatever it is given, page by page in time order. old_resource and new_resource are the
+    resource before and after the change, as JSON; changed_fields lists the fields that changed.
+    change_date_time is the account's own time (customer.time_zone). The ids of the campaign, ad
+    group, ad and asset are parsed from their resource names.
+    """
+
+    FIELDS = [
+        "customer.id",
+        "customer.time_zone",
+        "change_event.resource_name",
+        "change_event.change_date_time",
+        "change_event.change_resource_type",
+        "change_event.change_resource_name",
+        "change_event.client_type",
+        "change_event.user_email",
+        "change_event.resource_change_operation",
+        "change_event.changed_fields",
+        "change_event.old_resource",
+        "change_event.new_resource",
+        "change_event.campaign",
+        "change_event.ad_group",
+        "change_event.asset",
+    ]
+
+    @property
+    def gaql(self):
+        return f"SELECT {', '.join(self.FIELDS)} FROM change_event"
+
+    records_jsonpath = "$.results[*]"
+    name = "stream_change_event"
+    primary_keys = ["changeEvent__resourceName"]
+    replication_key = None
+    schema_filepath = SCHEMAS_DIR / "change_event.json"
+
+    def window(self):
+        """(first day, last day or None) of this run: the runner's window clamped to change_event's."""
+        own = self.stream_window()
+        start = end = None
+        try:
+            start = datetime.date.fromisoformat(str(own["start_date"])[:10]) if own.get("start_date") else None
+            end = datetime.date.fromisoformat(str(own["end_date"])[:10]) if own.get("end_date") else None
+        except ValueError:
+            self.logger.warning("%s: stream_windows is not a pair of days; reading the last %d days", self.name, CHANGE_EVENT_MAX_DAYS)
+            start = end = None
+        oldest = change_event_oldest_day()
+        if start is None or start < oldest:
+            start = oldest
+        if end is not None and end < start:
+            end = start
+        return start, end
+
+    def get_records(self, context):
+        if not context or not context.get("customer_id"):
+            return
+        customer = _sanitise_customer_id(str(context["customer_id"]))
+        start, end = self.window()
+        count = 0
+        for row in change_events(self, context, start, end, fields=self.FIELDS):
+            count += 1
+            yield self.post_process(row, context)
+        self.logger.info("%s: customer %s: %d change events from %s to %s", self.name, customer, count, start, end or "today")
+
+    def post_process(self, row, context):
+        row = dict(row)
+        event = dict(row.get("changeEvent") or {})
+        for key in ("oldResource", "newResource"):
+            if key in event:
+                event[key] = json.dumps(event[key], sort_keys=True)
+        changed = event.get("changedFields")
+        if isinstance(changed, (list, dict)):
+            event["changedFields"] = json.dumps(changed)
+        row["changeEvent"] = event
+        row["customer_id"] = _sanitise_customer_id(str(context["customer_id"]))
+        row["campaign_id"] = last_id_of(event.get("campaign"))
+        row["ad_group_id"] = last_id_of(event.get("adGroup"))
+        row["asset_id"] = last_id_of(event.get("asset"))
+        row["ad_id"] = ad_id_of(event.get("changeResourceName"))
+        return row
+
 
 class AdReportStream(ReportsStream):
     """Stream for ad report information from Google Ads."""
