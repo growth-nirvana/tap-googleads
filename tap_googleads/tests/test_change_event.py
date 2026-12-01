@@ -144,6 +144,9 @@ class TestIncrementalAds(unittest.TestCase):
 
         def search(context, query):
             self.queries.append(query)
+            if "FROM change_status" in query:
+                return iter([{"changeStatus": {"resourceName": "customers/1111111111/changeStatus/9", "lastChangeDateTime": f"{TODAY} 09:00:00",
+                                               "adGroupAd": "customers/1111111111/adGroupAds/23~504"}}])
             if "FROM change_event" in query:
                 return iter(FakeSearch(events)(context, query))
             return iter([{"adGroupAd": {"ad": {"id": "503"}}}, {"adGroupAd": {"ad": {"id": "501"}}}])
@@ -174,7 +177,11 @@ class TestIncrementalAds(unittest.TestCase):
         self.assertIn(f"segments.date >= '{since}'", served)
         ads = [q for q in self.queries if "ad_group_ad.ad.id IN" in q]
         self.assertEqual(len(ads), 1)
-        self.assertIn("IN (501, 502, 503)", ads[0])
+        self.assertIn("IN (501, 502, 503, 504)", ads[0])
+        status = next(q for q in self.queries if "FROM change_status" in q)
+        self.assertIn("change_status.resource_type = 'AD_GROUP_AD'", status)
+        self.assertIn(f"change_status.last_change_date_time >= '{since} 00:00:00.000000'", status)
+        self.assertIn("LIMIT 10000", status)
 
     def test_since_past_the_limit_reads_every_ad(self) -> None:
         stream = self._stream(stream_since={"stream_ad": "2021-01-01"})
