@@ -1435,6 +1435,61 @@ class AdAssetReportStream(ReportsStream):
             yield record
 
 
+class GroupPlacementReportStream(ReportsStream):
+    """Where each ad group's ads showed, by day (group_placement_view, segments.date).
+
+    One row per customer, ad group, placement, network, device and day: YouTube channels and
+    videos, websites, apps and YouTube TV networks (display names like "(YouTube TV) Hallmark TV"),
+    with their metrics. The placement is the view's own string (a channel id, video id, domain or
+    app id); placement_type says which.
+    """
+
+    @property
+    def gaql(self):
+        return f"""
+        SELECT
+            customer.id,
+            customer.descriptive_name,
+            campaign.id,
+            campaign.name,
+            ad_group.id,
+            ad_group.name,
+            group_placement_view.placement,
+            group_placement_view.placement_type,
+            group_placement_view.display_name,
+            group_placement_view.target_url,
+            group_placement_view.resource_name,
+            segments.ad_network_type,
+            segments.device,
+            metrics.impressions,
+            metrics.clicks,
+            metrics.cost_micros,
+            metrics.conversions,
+            metrics.conversions_value,
+            metrics.all_conversions,
+            metrics.all_conversions_value,
+            metrics.view_through_conversions,
+            metrics.interactions,
+            metrics.video_trueview_views,
+            segments.date
+        FROM group_placement_view
+        WHERE segments.date >= {self.start_date} and segments.date <= {self.end_date}
+        """
+
+    records_jsonpath = "$.results[*]"
+    name = "stream_group_placement_report"
+    primary_keys = [
+        "customer__id",
+        "adGroup__id",
+        "groupPlacementView__placement",
+        "segments__adNetworkType",
+        "segments__device",
+        "segments__date",
+    ]
+    replication_key = None
+    schema_filepath = SCHEMAS_DIR / "group_placement_report.json"
+
+
 class SearchQueryReportStream(ReportsStream):
     """Define custom stream for search query reporting."""
 

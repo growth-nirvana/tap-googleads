@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "properties": {
+    "customer__id": {"type": ["string", "null"]},
+    "customer__descriptiveName": {"type": ["string", "null"]},
+    "campaign__id": {"type": ["string", "null"]},
+    "campaign__name": {"type": ["string", "null"]},
+    "adGroup__id": {"type": ["string", "null"]},
+    "adGroup__name": {"type": ["string", "null"]},
+    "groupPlacementView__placement": {"type": ["string", "null"]},
+    "groupPlacementView__placementType": {"type": ["string", "null"]},
+    "groupPlacementView__displayName": {"type": ["string", "null"]},
+    "groupPlacementView__targetUrl": {"type": ["string", "null"]},
+    "groupPlacementView__resourceName": {"type": ["string", "null"]},
+    "segments__adNetworkType": {"type": ["string", "null"]},
+    "segments__device": {"type": ["string", "null"]},
+    "metrics__impressions": {"type": ["string", "null"]},
+    "metrics__clicks": {"type": ["string", "null"]},
+    "metrics__costMicros": {"type": ["string", "null"]},
+    "metrics__conversions": {"type": ["number", "null"]},
+    "metrics__conversionsValue": {"type": ["number", "null"]},
+    "metrics__allConversions": {"type": ["number", "null"]},
+    "metrics__allConversionsValue": {"type": ["number", "null"]},
+    "metrics__viewThroughConversions": {"type": ["string", "null"]},
+    "metrics__interactions": {"type": ["string", "null"]},
+    "metrics__videoTrueviewViews": {"type": ["string", "null"]},
+    "segments__date": {"type": ["string", "null"], "format": "date"},
+    "run_id": {"type": ["integer", "null"], "description": "Unique identifier for this tap run"}
+  }
+}
