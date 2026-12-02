@@ -101,6 +101,17 @@ CHANGE_EVENT_MAX_DAYS = 29
 CHANGE_EVENT_LIMIT = 10000
 
 
+# click_view keeps 90 days: "The requested date is too old. It cannot be older than 90 days."
+# (INVALID_ARGUMENT, the whole run fails). The oldest day asked for is 88 days before today in
+# UTC, so the window (89 days, today included) holds in every account's time zone.
+CLICK_VIEW_MAX_DAYS = 89
+
+
+def click_view_oldest_day(today: Optional[datetime.date] = None) -> datetime.date:
+    today = today or datetime.datetime.now(datetime.timezone.utc).date()
+    return today - datetime.timedelta(days=CLICK_VIEW_MAX_DAYS - 1)
+
+
 def change_event_oldest_day(today: Optional[datetime.date] = None) -> datetime.date:
     today = today or datetime.datetime.now(datetime.timezone.utc).date()
     return today - datetime.timedelta(days=CHANGE_EVENT_MAX_DAYS - 1)
@@ -470,16 +481,25 @@ class ClickViewReportStream(ReportsStream):
             params["pageToken"] = next_page_token
         return params
 
+    def days(self, context) -> List[datetime.date]:
+        """The days read for the context's customer: the runner's window for this stream
+        (stream_windows) when it gave one, else from the bookmark or start_date to end_date
+        (else today), both ends included; never a day older than click_view keeps
+        (click_view_oldest_day): such a day fails the whole run."""
+        window = self.stream_window()
+        raw_start = window.get("start_date") or self.get_starting_replication_key_value(context) or self.config["start_date"]
+        start = parse(str(raw_start)).date()
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        raw_end = window.get("end_date") or self.config.get("end_date")
+        end = min(parse(str(raw_end)).date(), today) if raw_end else today
+        oldest = click_view_oldest_day(today)
+        if start < oldest:
+            self.logger.info("%s: starting at %s, the oldest day click_view keeps, not %s", self.name, oldest, start)
+            start = oldest
+        return [start + datetime.timedelta(days=i) for i in range((end - start).days + 1)]
+
     def request_records(self, context):
-        start_value = self.get_starting_replication_key_value(context)
-
-        start_date =  parse(start_value).date()
-        end_date = parse(self.config["end_date"]).date()
-
-        delta = end_date - start_date
-        dates = (start_date + datetime.timedelta(days=i) for i in range(delta.days))
-
-        for self.date in dates:
+        for self.date in self.days(context):
             records = list(super().request_records(context))
 
             if not records:
