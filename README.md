@@ -65,6 +65,32 @@ With `stream_since.stream_ad` set to a day, each customer's ads are read only wh
 
 Config for settings that refer to a customer ID should be provided as a string comprising of 10 numeric characters (e.g. `123-456-7890` or `1234567890`).
 
+#### `custom_reports`
+
+Reports of your own, each a stream named `stream_custom_<name>`:
+
+```json
+"custom_reports": [{
+  "name": "keyword_device_daily",
+  "resource": "keyword_view",
+  "fields": ["campaign.name", "ad_group_criterion.keyword.text", "ad_group_criterion.keyword.match_type",
+             "segments.date", "segments.device", "metrics.cost_micros", "metrics.clicks", "metrics.conversions"]
+}]
+```
+
+- One Google Ads view per report (`resource`, the GAQL `FROM`), and exactly one of `segments.date`,
+  `segments.week` or `segments.month` among the fields: the window is `start_date` (or the customer's
+  `start_dates_by_customer`, or the stream's `stream_windows`) to `end_date`, whole weeks or months.
+- The query adds the ids the view carries (`customer.id`, `campaign.id`, `ad_group.id`, the keyword's
+  `ad_group_criterion.criterion_id`, `ad_group_ad.ad.id`, `asset_group.id`) and `<resource>.resource_name`.
+  Columns flatten as in the standard streams (`adGroupCriterion__keyword__text`, `metrics__costMicros`).
+- Key: `customer__id`, the view row's resource name and every segment picked.
+- Types come from Google's field list (`googleAdsFields:search`, read once at discovery): INT64 metrics
+  are integers, DOUBLE numbers, BOOLEAN booleans; ids, enums, dates and repeated fields are text.
+- A report Google refuses (HTTP 400) fails alone: a `CUSTOM REPORT FAILED <stream> customer <id>: <Google's
+  message>` line goes to stderr, the other streams sync, and the tap ends with
+  `CRITICAL Streams failed: <streams>` and exit code 1.
+
 #### `customer_ids`/`customer_id`
 If `customer_ids` is provided, the tap will sync get data for the corresponding customer accounts only. The same is true for `customer_id` but for a single customer account. If both are provided, `customer_ids` takes precedence. If neither are provided, all customer accounts available to the authenticated principal are synced. 
 

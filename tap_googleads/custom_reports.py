@@ -1,0 +1,305 @@
+"""Custom reports: streams a connection defines in config (custom_reports), one per report.
+
+Each report names one Google Ads view (the GAQL FROM resource) and its fields:
+
+    {"name": "keyword_device_daily", "resource": "keyword_view",
+     "fields": ["campaign.name", "ad_group_criterion.keyword.text", "segments.date",
+                "segments.device", "metrics.cost_micros", "metrics.clicks"]}
+
+and becomes the stream stream_custom_<name>. Its query adds the ids the view can carry
+(customer.id, campaign.id, ad_group.id, the keyword's criterion id, the ad's id, the asset
+group's id) and the view's resource_name, so its table joins the standard ones; its rows are
+keyed by customer, the view row's resource name and every segment picked. Exactly one time
+segment (segments.date, segments.week or segments.month) sets the window: the days from the
+connection's start date (or the customer's own, start_dates_by_customer) to its end date, whole
+weeks or months for those.
+
+Its schema comes from Google's field list (GoogleAdsFieldService, googleAdsFields:search, read
+once at discovery): INT64 metrics become integers, DOUBLE numbers, BOOLEAN booleans, the rest
+text (ids too, as in the standard tables; repeated fields as JSON). A field Google doesn't list
+is text, and the query then fails with Google's message.
+
+A report Google refuses (a 400: a field that doesn't exist or doesn't go with the view or the
+other fields) fails alone: its stream stops, a CUSTOM REPORT FAILED line on stderr says why,
+the other streams sync, and the tap ends with "CRITICAL Streams failed: <streams>" and exit 1,
+so the runner loads the others and leaves that report's table as it was.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from http import HTTPStatus
+from typing import Any, Dict, Iterable, List, Optional, Set
+
+import requests
+from singer_sdk.exceptions import FatalAPIError
+
+from tap_googleads.client import GoogleAdsStream
+from tap_googleads.streams import ReportsStream
+
+PREFIX = "stream_custom_"
+NAME_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
+TIME_SEGMENTS = ("segments.date", "segments.week", "segments.month")
+FIELD_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+RESOURCE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+MAX_FIELDS = 100
+# The ids added when the view can carry them (it is that resource, or lists it among its
+# attribute_resources), each with the resource it belongs to.
+ID_FIELDS = (
+    ("customer", "customer.id"),
+    ("campaign", "campaign.id"),
+    ("ad_group", "ad_group.id"),
+    ("ad_group_criterion", "ad_group_criterion.criterion_id"),
+    ("ad_group_ad", "ad_group_ad.ad.id"),
+    ("asset_group", "asset_group.id"),
+)
+# Marks the stderr line that says why a report failed (the runner turns it into a run notice).
+FAILED_MARKER = "CUSTOM REPORT FAILED"
+
+INTEGER_TYPES = {"INT32", "INT64", "UINT64"}
+NUMBER_TYPES = {"DOUBLE", "FLOAT"}
+
+
+class CustomReportError(ValueError):
+    """A custom report the config describes wrongly (checked before any request)."""
+
+
+def column(field: str) -> str:
+    """campaign.name -> campaign__name; ad_group_criterion.keyword.match_type ->
+    adGroupCriterion__keyword__matchType (the column the flattened row has)."""
+
+    def camel(part: str) -> str:
+        head, *rest = part.split("_")
+        return head + "".join(w[:1].upper() + w[1:] for w in rest)
+
+    return "__".join(camel(p) for p in field.split("."))
+
+
+def stream_name(report: Dict[str, Any]) -> str:
+    return PREFIX + str(report["name"])
+
+
+def check(reports: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The reports, normalized (fields once each, in order), or CustomReportError naming what's wrong."""
+    out: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for report in reports or []:
+        name = str(report.get("name") or "")
+        if not NAME_PATTERN.match(name):
+            raise CustomReportError(f"custom report {name!r}: the name takes letters, numbers and _ only")
+        if name.lower() in seen:
+            raise CustomReportError(f"custom report {name}: another report has that name")
+        seen.add(name.lower())
+        resource = str(report.get("resource") or "")
+        if not RESOURCE_PATTERN.match(resource):
+            raise CustomReportError(f"custom report {name}: name one Google Ads view as its resource (e.g. keyword_view)")
+        fields = list(dict.fromkeys(str(f).strip() for f in report.get("fields") or [] if str(f).strip()))
+        if bad := [f for f in fields if not FIELD_PATTERN.match(f)]:
+            raise CustomReportError(f"custom report {name}: not a Google Ads field: {', '.join(bad)}")
+        times = [f for f in fields if f in TIME_SEGMENTS]
+        if len(times) != 1:
+            raise CustomReportError(f"custom report {name}: pick exactly one of {', '.join(TIME_SEGMENTS)}")
+        if not any(f.startswith("metrics.") for f in fields):
+            raise CustomReportError(f"custom report {name}: pick at least one metric")
+        if len(fields) > MAX_FIELDS:
+            raise CustomReportError(f"custom report {name}: at most {MAX_FIELDS} fields")
+        out.append({"name": name, "resource": resource, "fields": fields})
+    return out
+
+
+def id_fields(resource: str, attribute_resources: Iterable[str]) -> List[str]:
+    """The ids a view's rows carry: those of the view itself and of the resources it's attributed to."""
+    reachable = {resource, *attribute_resources}
+    return [field for owner, field in ID_FIELDS if owner in reachable]
+
+
+def selected_fields(report: Dict[str, Any], attribute_resources: Iterable[str]) -> List[str]:
+    """Every field the report's query selects: the ids, the view's resource_name, then its own."""
+    resource = report["resource"]
+    return list(dict.fromkeys([*id_fields(resource, attribute_resources), f"{resource}.resource_name", *report["fields"]]))
+
+
+def json_type(field: str, meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """A column's JSON schema from Google's field metadata (dataType, isRepeated)."""
+    if field.endswith(".resource_name"):
+        return {"type": ["string", "null"]}
+    meta = meta or {}
+    data_type = str(meta.get("dataType") or "")
+    if meta.get("isRepeated"):
+        return {"type": ["string", "null"]}
+    if field == "segments.date":
+        return {"type": ["string", "null"], "format": "date"}
+    is_id = field.endswith(".id") or field.endswith("_id")
+    if data_type in INTEGER_TYPES and not is_id:
+        return {"type": ["integer", "null"]}
+    if data_type in NUMBER_TYPES:
+        return {"type": ["number", "null"]}
+    if data_type == "BOOLEAN":
+        return {"type": ["boolean", "null"]}
+    return {"type": ["string", "null"]}
+
+
+def schema_for(fields: List[str], metadata: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    properties = {column(f): json_type(f, metadata.get(f)) for f in fields}
+    properties["run_id"] = {"type": ["integer", "null"], "description": "Unique identifier for this tap run"}
+    return {"type": "object", "properties": properties}
+
+
+def key_columns(report: Dict[str, Any]) -> List[str]:
+    """customer + the view row's resource name + every segment picked (the time segment included)."""
+    segments = [f for f in report["fields"] if f.startswith("segments.")]
+    return [column("customer.id"), column(f"{report['resource']}.resource_name"), *(column(f) for f in segments)]
+
+
+def quoted(names: Iterable[str]) -> str:
+    return ", ".join("'" + n.replace("'", "") + "'" for n in names)
+
+
+def field_metadata(stream: GoogleAdsStream, names: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+    """Google's metadata for these fields and resources (googleAdsFields:search), by name.
+    Raises on a failed request: a schema can't be guessed."""
+    names = sorted(set(names))
+    if not names:
+        return {}
+    query = (
+        "SELECT name, data_type, is_repeated, category, attribute_resources, selectable_with "
+        f"WHERE name IN ({quoted(names)})"
+    )
+    url = f"{stream.url_base}/googleAdsFields:search"
+    headers = {**stream.http_headers, **stream.authenticator.auth_headers, "Content-Type": "application/json"}
+    found: Dict[str, Dict[str, Any]] = {}
+    token = None
+    while True:
+        body: Dict[str, Any] = {"query": query, "pageSize": 10000}
+        if token:
+            body["pageToken"] = token
+        response = requests.post(url, headers=headers, data=json.dumps(body), timeout=60)
+        if response.status_code != HTTPStatus.OK:
+            raise RuntimeError(f"Google Ads field list (googleAdsFields:search) failed: {stream.response_error_message(response)}")
+        data = response.json()
+        for row in data.get("results") or []:
+            found[row.get("name")] = row
+        token = data.get("nextPageToken")
+        if not token:
+            return found
+
+
+def google_message(response: Optional[requests.Response]) -> str:
+    """Google's own words for a refused query: each error's message and code, and the request id."""
+    if response is None:
+        return ""
+    try:
+        error = response.json()[0]["error"] if isinstance(response.json(), list) else response.json()["error"]
+    except Exception:
+        return (response.text or "")[:1000]
+    parts: List[str] = []
+    request_id = ""
+    for detail in error.get("details") or []:
+        request_id = request_id or detail.get("requestId") or ""
+        for item in detail.get("errors") or []:
+            codes = [v for v in (item.get("errorCode") or {}).values() if isinstance(v, str)]
+            parts.append(item.get("message", "") + (f" ({', '.join(codes)})" if codes else ""))
+    text = " ".join(p for p in parts if p) or error.get("message") or ""
+    return text + (f" · request {request_id}" if request_id else "")
+
+
+class CustomReportStream(ReportsStream):
+    """One custom report (config custom_reports): its GAQL, schema and key built from the report."""
+
+    records_jsonpath = "$.results[*]"
+    replication_key = None
+    # The query can be long (up to 100 fields): in the body only.
+    query_in_url = False
+
+    def __init__(self, *args: Any, report: Dict[str, Any], fields: List[str], schema: Dict[str, Any], **kwargs: Any) -> None:
+        self.report = report
+        self.fields = fields
+        self._integer_columns = [c for c, s in schema["properties"].items() if "integer" in s["type"] and c != "run_id"]
+        super().__init__(*args, schema=schema, name=stream_name(report), **kwargs)
+        self.primary_keys = key_columns(report)
+
+    @property
+    def grain(self) -> str:
+        return next(f for f in self.report["fields"] if f in TIME_SEGMENTS)
+
+    @property
+    def gaql(self) -> str:
+        grain = self.grain
+        if grain == "segments.week":
+            lower, upper = self.week_start_date, self.week_end_date
+        elif grain == "segments.month":
+            lower, upper = self.month_start_date, self.month_end_date
+        else:
+            lower, upper = self.start_date, self.end_date
+        return (
+            f"SELECT {', '.join(self.fields)} FROM {self.report['resource']} "
+            f"WHERE {grain} >= {lower} AND {grain} <= {upper}"
+        )
+
+    def post_process(self, row: dict, context: Optional[dict] = None) -> dict:
+        # INT64 values arrive as JSON strings: the columns are integers.
+        for name in self._integer_columns:
+            path = name.split("__")
+            node: Any = row
+            for part in path[:-1]:
+                node = node.get(part) if isinstance(node, dict) else None
+            if isinstance(node, dict) and isinstance(node.get(path[-1]), str):
+                try:
+                    node[path[-1]] = int(node[path[-1]])
+                except ValueError:
+                    pass
+        return row
+
+    def get_records(self, context: Optional[dict]):
+        if self.name in self._tap.failed_custom_reports:
+            # Refused for one customer: the fields are refused for every one.
+            return
+        try:
+            yield from super().get_records(context)
+        except FatalAPIError as exc:
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+            if status != HTTPStatus.BAD_REQUEST:
+                raise
+            customer = (context or {}).get("customer_id") or ""
+            why = google_message(response) or str(exc)
+            self._tap.failed_custom_reports[self.name] = why
+            # One line, for the runner's notice: stream, customer, Google's words.
+            print(f"{FAILED_MARKER} {self.name} customer {customer}: {why}", file=sys.stderr, flush=True)
+            self.logger.error("%s: Google refused the report's query for customer %s: %s", self.name, customer, why)
+
+    def validate_response(self, response: requests.Response) -> None:
+        if response.status_code == HTTPStatus.BAD_REQUEST:
+            error = FatalAPIError(self.response_error_message(response))
+            error.response = response  # type: ignore[attr-defined]
+            raise error
+        super().validate_response(response)
+
+
+def build_streams(tap: Any, reports: List[Dict[str, Any]]) -> List[CustomReportStream]:
+    """One stream per report, typed from one read of Google's field list."""
+    if not reports:
+        return []
+    probe = CustomReportProbe(tap=tap)
+    names: Set[str] = set()
+    for report in reports:
+        names.add(report["resource"])
+        names.update(report["fields"])
+        names.update(f for _, f in ID_FIELDS)
+    metadata = field_metadata(probe, names)
+    streams = []
+    for report in reports:
+        attributed = (metadata.get(report["resource"]) or {}).get("attributeResources") or []
+        fields = selected_fields(report, attributed)
+        streams.append(CustomReportStream(tap=tap, report=report, fields=fields, schema=schema_for(fields, metadata)))
+    return streams
+
+
+class CustomReportProbe(GoogleAdsStream):
+    """Not synced: the credentials and headers for the field list request."""
+
+    name = "custom_report_probe"
+    path = "/googleAdsFields:search"
+    schema = {"type": "object", "properties": {}}

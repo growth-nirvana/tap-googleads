@@ -1,11 +1,14 @@
 """GoogleAds tap class."""
 
+import sys
 from datetime import datetime, timedelta, timezone
 from typing import List
 
 from singer_sdk import Stream, Tap
 from singer_sdk import typing as th  # JSON schema typing helpers
 from singer_sdk.exceptions import ConfigValidationError
+
+from tap_googleads import custom_reports
 
 from tap_googleads.streams import (
     AccessibleCustomers,
@@ -237,6 +240,20 @@ class TapGoogleAds(Tap):
             description="Per stream, read only what changed since this day (stream_ad: ads named by change events or with impressions since then). Missing: the stream is read whole.",
         ),
         th.Property(
+            "custom_reports",
+            th.ArrayType(th.ObjectType(
+                th.Property("name", th.StringType, required=True),
+                th.Property("resource", th.StringType, required=True),
+                th.Property("fields", th.ArrayType(th.StringType), required=True),
+            )),
+            description=(
+                "Reports of your own, each a stream named stream_custom_<name>: one Google Ads view "
+                "(resource, the GAQL FROM) and its fields (attributes, segments, metrics), exactly one of "
+                "segments.date, segments.week or segments.month among them. The ids the view carries and its "
+                "resource_name are added. A report Google refuses fails alone (the others sync; exit 1)."
+            ),
+        ),
+        th.Property(
             "enable_click_view_report_stream",
             th.BooleanType,
             description="Enables the tap's ClickViewReportStream. This requires setting up / permission on your google ads account(s)",
@@ -245,6 +262,9 @@ class TapGoogleAds(Tap):
     ).to_dict()
 
     def __init__(self, *args, **kwargs):
+        # Custom reports Google refused this run: stream name -> Google's message.
+        self.failed_custom_reports = {}
+        self._custom_streams = None
         super().__init__(*args, **kwargs)
         if "start_date" not in self.config:
             lookback_days = self.config.get("lookback_days", 30)
@@ -261,7 +281,26 @@ class TapGoogleAds(Tap):
         """Return a list of discovered streams."""
         if self.config["enable_click_view_report_stream"]:
             STREAM_TYPES.append(ClickViewReportStream)
-        return [stream_class(tap=self) for stream_class in STREAM_TYPES]
+        return [stream_class(tap=self) for stream_class in STREAM_TYPES] + self.custom_report_streams()
+
+    def custom_report_streams(self) -> List[Stream]:
+        """The config's custom reports, one stream each (typed from Google's field list, read once)."""
+        if self._custom_streams is None:
+            try:
+                reports = custom_reports.check(self.config.get("custom_reports") or [])
+            except custom_reports.CustomReportError as exc:
+                raise ConfigValidationError(str(exc)) from None
+            self._custom_streams = custom_reports.build_streams(self, reports)
+        return self._custom_streams
+
+    def sync_all(self) -> None:
+        """Every selected stream; then, when Google refused a custom report, name it and exit 1
+        (the others synced; the runner loads them and leaves that report's table as it was)."""
+        super().sync_all()
+        if self.failed_custom_reports:
+            names = ", ".join(sorted(self.failed_custom_reports))
+            print(f"CRITICAL Streams failed: {names}", file=sys.stderr, flush=True)
+            sys.exit(1)
 
     def _validate_config(self, *, raise_errors: bool = True) -> None:
         """Validate configuration.
