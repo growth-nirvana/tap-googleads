@@ -270,6 +270,8 @@ class TapGoogleAds(Tap):
     def __init__(self, *args, **kwargs):
         # Custom reports Google refused this run: stream name -> Google's message.
         self.failed_custom_reports = {}
+        # Location names of custom reports' location segments, by resource name, looked up once a run.
+        self.geo_target_names = {}
         self._custom_streams = None
         super().__init__(*args, **kwargs)
         if "start_date" not in self.config:

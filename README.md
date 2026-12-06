@@ -93,6 +93,12 @@ Reports of your own, each a stream named `stream_custom_<name>`:
   `ad_group_criterion.criterion_id`, `ad_group_ad.ad.id`, `asset_group.id`) and `<resource>.resource_name`.
   Columns flatten as in the standard streams (`adGroupCriterion__keyword__text`, `metrics__costMicros`).
 - Key: `customer__id`, the view row's resource name and every segment picked.
+- Location segments (`segments.geo_target_airport`, `_canton`, `_city`, `_county`, `_district`, `_metro`,
+  `_most_specific_location`, `_postal_code`, `_province`, `_region`, `_state`) come back as resource names
+  (`geoTargetConstants/1014221`): each picked one gets the location's name (`geo_target_constant.name`) in a
+  column next to it, `<column>_name` (`segments__geoTargetCity` → `segments__geoTargetCity_name`). Names are
+  looked up from `geo_target_constant`, 500 ids a query, each id once a run; an id Google doesn't know
+  leaves the name null.
 - Types come from Google's field list (`googleAdsFields:search`, read once at discovery): INT64 metrics
   are integers, DOUBLE numbers, BOOLEAN booleans; ids, enums, dates and repeated fields are text.
 - A report Google refuses (HTTP 400) fails alone: a `CUSTOM REPORT FAILED <stream> customer <id>: <Google's
