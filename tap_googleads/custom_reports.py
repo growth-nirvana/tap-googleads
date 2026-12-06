@@ -19,6 +19,11 @@ once at discovery): INT64 metrics become integers, DOUBLE numbers, BOOLEAN boole
 text (ids too, as in the standard tables; repeated fields as JSON). A field Google doesn't list
 is text, and the query then fails with Google's message.
 
+Location segments (segments.geo_target_city, _region, _metro, ...) come back as resource names
+(geoTargetConstants/1014221): each picked one gets a column of the location's name next to it
+(segments__geoTargetCity_name, geo_target_constant.name), looked up in batches once per id per run.
+An id Google doesn't know leaves the name null; the row is still emitted.
+
 A report Google refuses (a 400: a field that doesn't exist or doesn't go with the view or the
 other fields) fails alone: its stream stops, a CUSTOM REPORT FAILED line on stderr says why,
 the other streams sync, and the tap ends with "CRITICAL Streams failed: <streams>" and exit 1,
@@ -31,7 +36,7 @@ import json
 import re
 import sys
 from http import HTTPStatus
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 import requests
 from singer_sdk.exceptions import FatalAPIError
@@ -57,6 +62,21 @@ ID_FIELDS = (
 )
 # Marks the stderr line that says why a report failed (the runner turns it into a run notice).
 FAILED_MARKER = "CUSTOM REPORT FAILED"
+
+# Location segments: their values are geo target constant resource names, each gets a name column.
+GEO_SEGMENTS = tuple(
+    f"segments.geo_target_{kind}"
+    for kind in (
+        "airport", "canton", "city", "county", "district", "metro",
+        "most_specific_location", "postal_code", "province", "region", "state",
+    )
+)
+GEO_NAME_SUFFIX = "_name"
+GEO_RESOURCE_PATTERN = re.compile(r"^geoTargetConstants/[0-9]+$")
+# Resource names per lookup query (well inside Google's query length limit).
+GEO_BATCH_SIZE = 500
+# Rows held back while their locations' names are looked up.
+GEO_ROW_BUFFER = 5000
 
 INTEGER_TYPES = {"INT32", "INT64", "UINT64"}
 NUMBER_TYPES = {"DOUBLE", "FLOAT"}
@@ -141,8 +161,20 @@ def json_type(field: str, meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     return {"type": ["string", "null"]}
 
 
+def geo_name_column(field: str) -> str:
+    """segments.geo_target_city -> segments__geoTargetCity_name (sits next to segments__geoTargetCity)."""
+    return column(field) + GEO_NAME_SUFFIX
+
+
 def schema_for(fields: List[str], metadata: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
-    properties = {column(f): json_type(f, metadata.get(f)) for f in fields}
+    properties: Dict[str, Any] = {}
+    for f in fields:
+        properties[column(f)] = json_type(f, metadata.get(f))
+        if f in GEO_SEGMENTS:
+            properties[geo_name_column(f)] = {
+                "type": ["string", "null"],
+                "description": f"The location's name (geo_target_constant.name) for {f}",
+            }
     properties["run_id"] = {"type": ["integer", "null"], "description": "Unique identifier for this tap run"}
     return {"type": "object", "properties": properties}
 
@@ -186,6 +218,43 @@ def field_metadata(stream: GoogleAdsStream, names: Iterable[str]) -> Dict[str, D
             return found
 
 
+def geo_query(resource_names: List[str]) -> str:
+    return (
+        "SELECT geo_target_constant.resource_name, geo_target_constant.id, geo_target_constant.name "
+        f"FROM geo_target_constant WHERE geo_target_constant.resource_name IN ({quoted(resource_names)})"
+    )
+
+
+def resolve_geo_names(
+    resource_names: Iterable[str],
+    cache: Dict[str, Optional[str]],
+    search: Callable[[str], Iterable[Dict[str, Any]]],
+    batch_size: Optional[int] = None,
+) -> int:
+    """Look up the names of the locations not in the cache yet, batch_size per query (search runs one
+    GAQL query and returns its rows), and store them in the cache: an id Google doesn't return (or
+    that isn't a geo target constant resource name) is stored as None, so it isn't asked for again.
+    Returns the number of queries run."""
+    wanted = [r for r in dict.fromkeys(resource_names) if r and r not in cache]
+    for r in wanted:
+        if not GEO_RESOURCE_PATTERN.match(r):
+            cache[r] = None
+    wanted = [r for r in wanted if r not in cache]
+    batch_size = batch_size or GEO_BATCH_SIZE
+    queries = 0
+    for i in range(0, len(wanted), batch_size):
+        batch = wanted[i : i + batch_size]
+        found: Dict[str, Optional[str]] = {}
+        for row in search(geo_query(batch)):
+            geo = row.get("geoTargetConstant") or {}
+            if geo.get("resourceName"):
+                found[geo["resourceName"]] = geo.get("name")
+        queries += 1
+        for r in batch:
+            cache[r] = found.get(r)
+    return queries
+
+
 def google_message(response: Optional[requests.Response]) -> str:
     """Google's own words for a refused query: each error's message and code, and the request id."""
     if response is None:
@@ -217,6 +286,8 @@ class CustomReportStream(ReportsStream):
         self.report = report
         self.fields = fields
         self._integer_columns = [c for c, s in schema["properties"].items() if "integer" in s["type"] and c != "run_id"]
+        # Nested paths of the picked location segments (segments, geoTargetCity).
+        self._geo_paths = [column(f).split("__") for f in fields if f in GEO_SEGMENTS]
         super().__init__(*args, schema=schema, name=stream_name(report), **kwargs)
         self.primary_keys = key_columns(report)
 
@@ -256,6 +327,63 @@ class CustomReportStream(ReportsStream):
         if self.name in self._tap.failed_custom_reports:
             # Refused for one customer: the fields are refused for every one.
             return
+        records = self._report_records(context)
+        if not self._geo_paths:
+            yield from records
+            return
+        rows: List[dict] = []
+        for row in records:
+            rows.append(row)
+            if len(rows) >= GEO_ROW_BUFFER:
+                yield from self._with_geo_names(rows, context)
+                rows = []
+        if rows:
+            yield from self._with_geo_names(rows, context)
+
+    def _geo_parent(self, row: dict, path: List[str]) -> Optional[dict]:
+        node: Any = row
+        for part in path[:-1]:
+            node = node.get(part) if isinstance(node, dict) else None
+        return node if isinstance(node, dict) else None
+
+    def _with_geo_names(self, rows: List[dict], context: Optional[dict]) -> List[dict]:
+        """The rows with each picked location segment's name set next to its id (None when unknown)."""
+        cache: Dict[str, Optional[str]] = self._tap.geo_target_names
+        wanted = []
+        for row in rows:
+            for path in self._geo_paths:
+                parent = self._geo_parent(row, path)
+                value = parent.get(path[-1]) if parent else None
+                if isinstance(value, str):
+                    wanted.append(value)
+        before = len(cache)
+        queries = resolve_geo_names(wanted, cache, lambda query: self._geo_search(context, query))
+        if queries:
+            new = list(cache.items())[before:]
+            self.logger.info(
+                "%s: looked up %d location names in %d queries (%d unknown)",
+                self.name, len(new), queries, sum(1 for _, name in new if name is None),
+            )
+        for row in rows:
+            for path in self._geo_paths:
+                parent = self._geo_parent(row, path)
+                if parent is None:
+                    continue
+                value = parent.get(path[-1])
+                parent[path[-1] + GEO_NAME_SUFFIX] = cache.get(value) if isinstance(value, str) else None
+        return rows
+
+    def _geo_search(self, context: Optional[dict], query: str) -> List[dict]:
+        """One geo_target_constant query's rows. A failure here is not the report's (never read as a
+        refused report): it raises RuntimeError with Google's words."""
+        try:
+            return list(self.search(context, query))
+        except FatalAPIError as exc:
+            raise RuntimeError(
+                f"Google Ads location names (geo_target_constant) failed: {google_message(getattr(exc, 'response', None)) or exc}"
+            ) from exc
+
+    def _report_records(self, context: Optional[dict]):
         try:
             yield from super().get_records(context)
         except FatalAPIError as exc:
