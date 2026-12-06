@@ -370,6 +370,7 @@ class CustomerHierarchyStream(GoogleAdsStream):
 
 class ReportsStream(GoogleAdsStream):
     parent_stream_type = CustomerHierarchyStream
+    uses_conversion_window = True
 
     def get_records(self, context):
         records =  super().get_records(context)
