@@ -221,6 +221,12 @@ class TapGoogleAds(Tap):
             description="Per customer id, an ISO start date that replaces start_date for that customer's reports (e.g. a 90-day conversion window). Others use start_date.",
         ),
         th.Property(
+            "lookback_by_conversion_window",
+            th.BooleanType,
+            description="Each customer's reports start at least its longest conversion window back (its enabled conversion actions' click-through lookback window, read once per run), when that is before its start date: conversions are booked on the day of the click. Not for streams with their own window (stream_windows).",
+            default=False,
+        ),
+        th.Property(
             "end_date",
             th.DateType,
             description="ISO end date for all of the streams that use date-based filtering. Defaults to the current day.",

@@ -65,6 +65,14 @@ With `stream_since.stream_ad` set to a day, each customer's ads are read only wh
 
 Config for settings that refer to a customer ID should be provided as a string comprising of 10 numeric characters (e.g. `123-456-7890` or `1234567890`).
 
+#### `lookback_by_conversion_window`
+
+When true, each customer's reports start at least its longest conversion window back: the largest
+`conversion_action.click_through_lookback_window_days` of its enabled conversion actions, read once
+per customer per run. Google books a conversion on the day of the click, so a 90-day window changes
+days up to 90 days back. Never later than `start_date` / `start_dates_by_customer`; streams with
+their own window (`stream_windows`) and a customer whose window can't be read keep theirs.
+
 #### `custom_reports`
 
 Reports of your own, each a stream named `stream_custom_<name>`:

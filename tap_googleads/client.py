@@ -1,6 +1,6 @@
 """REST client handling, including GoogleAdsStream base class."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from backports.cached_property import cached_property
 from typing import Any, Dict, Optional
 import logging
@@ -204,11 +204,62 @@ class GoogleAdsStream(RESTStream):
 
     # The customer whose records are being read (start_dates_by_customer): partitions run one at a time.
     _date_customer: Optional[str] = None
+    # Per customer, its longest conversion window in days (lookback_by_conversion_window), read once
+    # per tap run and shared by every stream; None when it couldn't be read.
+    _conversion_windows: Dict[str, Optional[int]] = {}
+    # Report streams (ReportsStream) read their customer's window; the account listings don't.
+    uses_conversion_window: bool = False
+
+    CONVERSION_WINDOW_QUERY = (
+        "SELECT conversion_action.click_through_lookback_window_days FROM conversion_action "
+        "WHERE conversion_action.status = 'ENABLED'"
+    )
+
+    def conversion_window_days(self, context: Optional[dict]) -> Optional[int]:
+        """The context's customer's longest conversion window (its enabled conversion actions'
+        click-through lookback window), in days. Read once per customer; a failed read logs a
+        warning and leaves the customer's window as configured."""
+        customer = self._date_customer
+        if not customer:
+            return None
+        if customer in GoogleAdsStream._conversion_windows:
+            return GoogleAdsStream._conversion_windows[customer]
+        days: Optional[int] = None
+        try:
+            headers = {**self.http_headers, **self.authenticator.auth_headers, "Content-Type": "application/json"}
+            login = self.get_login_customer_id(context)
+            if login:
+                headers["login-customer-id"] = login
+            url = f"{self.url_base}/customers/{customer}/googleAds:search"
+            token = None
+            while True:
+                body = {"query": self.CONVERSION_WINDOW_QUERY}
+                if token:
+                    body["pageToken"] = token
+                response = requests.post(url, headers=headers, json=body, timeout=60)
+                if response.status_code != 200:
+                    raise RuntimeError(self.response_error_message(response))
+                data = response.json()
+                for row in data.get("results") or []:
+                    value = (row.get("conversionAction") or {}).get("clickThroughLookbackWindowDays")
+                    if value is not None:
+                        days = max(days or 0, int(value))
+                token = data.get("nextPageToken")
+                if not token:
+                    break
+            self.logger.info("Customer %s: longest conversion window %s days", customer, days)
+        except Exception as exc:  # the configured window still applies
+            self.logger.warning("Customer %s: couldn't read its conversion windows (%s); its lookback is as configured", customer, exc)
+            days = None
+        GoogleAdsStream._conversion_windows[customer] = days
+        return days
 
     def get_records(self, context):
         """Get records from the stream."""
         self.logger.debug("Starting get_records for stream: %s", self.name)
         self._date_customer = _sanitise_customer_id(str(context["customer_id"])) if context and context.get("customer_id") else None
+        if self.uses_conversion_window and self.config.get("lookback_by_conversion_window") and not self.stream_window():
+            self.conversion_window_days(context)
         try:
             for record in super().get_records(context):
                 yield record
@@ -261,14 +312,24 @@ class GoogleAdsStream(RESTStream):
         one, else start_dates_by_customer[customer_id] when set (an account re-read further back
         for its own conversion window), else start_date."""
         by_customer = self.config.get("start_dates_by_customer") or {}
-        raw = self.stream_window().get("start_date")
+        window = self.stream_window().get("start_date")
+        raw = window
         if not raw:
             raw = by_customer.get(self._date_customer) if self._date_customer else None
         raw = raw or self.config["start_date"]
         try:
-            return datetime.fromisoformat(str(raw))
+            start = datetime.fromisoformat(str(raw))
         except Exception:
-            return datetime.strptime(str(raw), "%Y-%m-%dT%H:%M:%SZ")
+            start = datetime.strptime(str(raw), "%Y-%m-%dT%H:%M:%SZ")
+        # lookback_by_conversion_window: a customer whose conversions land later re-reads its
+        # longest conversion window, when that reaches further back.
+        days = GoogleAdsStream._conversion_windows.get(self._date_customer) if self._date_customer else None
+        if not window and days and self.config.get("lookback_by_conversion_window"):
+            today = datetime.now(timezone.utc).replace(tzinfo=None)
+            reach = datetime(today.year, today.month, today.day) - timedelta(days=days)
+            if reach < start.replace(tzinfo=None):
+                start = reach
+        return start
 
     @property
     def start_date(self):
