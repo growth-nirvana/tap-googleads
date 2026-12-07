@@ -121,6 +121,33 @@ class TestStream(unittest.TestCase):
         self.assertIn("WHERE segments.date >= '2026-11-28' AND segments.date <= '2026-12-04'", q)
         self.assertNotIn("ad_group_ad.ad.id", q)
 
+    def test_joinable_resources_are_attribute_resources_and_selectable_with_resources(self) -> None:
+        meta = {"attributeResources": ["customer"],
+                "selectableWith": ["campaign", "ad_group", "segments.date", "metrics.clicks", "ad_group.name"]}
+        self.assertEqual(custom_reports.joinable_resources(meta), ["customer", "campaign", "ad_group"])
+        self.assertEqual(custom_reports.joinable_resources(None), [])
+
+    @responses.activate
+    def test_geographic_view_rows_carry_campaign_and_ad_group_ids(self) -> None:
+        # geographic_view: Google lists campaign and ad_group in selectable_with, not attribute_resources.
+        rows = [r for r in FIELD_ROWS if r["name"] != "keyword_view"] + [
+            {"name": "geographic_view", "category": "RESOURCE", "dataType": "MESSAGE", "isRepeated": False,
+             "attributeResources": ["customer"],
+             "selectableWith": ["ad_group", "campaign", "customer", "segments.date", "metrics.clicks"]},
+        ]
+        responses.add(responses.POST, TOKEN_URL, json={"access_token": "t", "expires_in": 3600})
+        responses.add(responses.POST, FIELDS_URL, json={"results": rows})
+        report = {"name": "geo", "resource": "geographic_view",
+                  "fields": ["segments.date", "segments.geo_target_city", "metrics.clicks"]}
+        tap = TapGoogleAds(config=_config(custom_reports=[report]))
+        stream = next(s for s in tap.discover_streams() if s.name == "stream_custom_geo")
+        self.assertEqual(stream.fields[:4], ["customer.id", "campaign.id", "ad_group.id", "geographic_view.resource_name"])
+        self.assertEqual(
+            stream.primary_keys,
+            ["customer__id", "geographicView__resourceName", "campaign__id", "adGroup__id",
+             "segments__date", "segments__geoTargetCity"],
+        )
+
     def test_week_and_month_windows_are_whole(self) -> None:
         fields = [f for f in REPORT["fields"] if f != "segments.date"]
         _, weekly = self._stream({**REPORT, "name": "w", "fields": [*fields, "segments.week"]})
@@ -144,7 +171,8 @@ class TestStream(unittest.TestCase):
         self.assertIn("keywordView__resourceName", props)
         self.assertEqual(
             stream.primary_keys,
-            ["customer__id", "keywordView__resourceName", "segments__date", "segments__device"],
+            ["customer__id", "keywordView__resourceName", "campaign__id", "adGroup__id",
+             "adGroupCriterion__criterionId", "segments__date", "segments__device"],
         )
 
     def test_int64_values_become_integers(self) -> None:

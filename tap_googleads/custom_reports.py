@@ -50,8 +50,9 @@ TIME_SEGMENTS = ("segments.date", "segments.week", "segments.month")
 FIELD_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
 RESOURCE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 MAX_FIELDS = 100
-# The ids added when the view can carry them (it is that resource, or lists it among its
-# attribute_resources), each with the resource it belongs to.
+# The ids added when the view can carry them (it is that resource, or that resource is joinable:
+# among its attribute_resources, or a resource name, without a dot, in its selectable_with), each
+# with the resource it belongs to.
 ID_FIELDS = (
     ("customer", "customer.id"),
     ("campaign", "campaign.id"),
@@ -129,8 +130,17 @@ def check(reports: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def joinable_resources(meta: Optional[Dict[str, Any]]) -> List[str]:
+    """A view's joinable resources (Google's field list row for it): its attribute_resources, union the
+    resources (entries without a dot) in its selectable_with. geographic_view: customer, campaign, ad_group."""
+    meta = meta or {}
+    attributed = list(meta.get("attributeResources") or [])
+    selectable = [n for n in meta.get("selectableWith") or [] if "." not in n]
+    return list(dict.fromkeys([*attributed, *selectable]))
+
+
 def id_fields(resource: str, attribute_resources: Iterable[str]) -> List[str]:
-    """The ids a view's rows carry: those of the view itself and of the resources it's attributed to."""
+    """The ids a view's rows carry: those of the view itself and of the resources joinable to it."""
     reachable = {resource, *attribute_resources}
     return [field for owner, field in ID_FIELDS if owner in reachable]
 
@@ -179,10 +189,15 @@ def schema_for(fields: List[str], metadata: Dict[str, Dict[str, Any]]) -> Dict[s
     return {"type": "object", "properties": properties}
 
 
-def key_columns(report: Dict[str, Any]) -> List[str]:
-    """customer + the view row's resource name + every segment picked (the time segment included)."""
+def key_columns(report: Dict[str, Any], fields: Optional[List[str]] = None) -> List[str]:
+    """customer + the view row's resource name + the ids added (a geographic_view row is per campaign
+    and ad group under one resource name) + every segment picked (the time segment included)."""
     segments = [f for f in report["fields"] if f.startswith("segments.")]
-    return [column("customer.id"), column(f"{report['resource']}.resource_name"), *(column(f) for f in segments)]
+    ids = [f for _, f in ID_FIELDS if f != "customer.id" and f in (fields or [])]
+    return list(dict.fromkeys([
+        column("customer.id"), column(f"{report['resource']}.resource_name"),
+        *(column(f) for f in ids), *(column(f) for f in segments),
+    ]))
 
 
 def quoted(names: Iterable[str]) -> str:
@@ -289,7 +304,7 @@ class CustomReportStream(ReportsStream):
         # Nested paths of the picked location segments (segments, geoTargetCity).
         self._geo_paths = [column(f).split("__") for f in fields if f in GEO_SEGMENTS]
         super().__init__(*args, schema=schema, name=stream_name(report), **kwargs)
-        self.primary_keys = key_columns(report)
+        self.primary_keys = key_columns(report, fields)
 
     @property
     def grain(self) -> str:
@@ -419,8 +434,7 @@ def build_streams(tap: Any, reports: List[Dict[str, Any]]) -> List[CustomReportS
     metadata = field_metadata(probe, names)
     streams = []
     for report in reports:
-        attributed = (metadata.get(report["resource"]) or {}).get("attributeResources") or []
-        fields = selected_fields(report, attributed)
+        fields = selected_fields(report, joinable_resources(metadata.get(report["resource"])))
         streams.append(CustomReportStream(tap=tap, report=report, fields=fields, schema=schema_for(fields, metadata)))
     return streams
 

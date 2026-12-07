@@ -90,9 +90,11 @@ Reports of your own, each a stream named `stream_custom_<name>`:
   `segments.week` or `segments.month` among the fields: the window is `start_date` (or the customer's
   `start_dates_by_customer`, or the stream's `stream_windows`) to `end_date`, whole weeks or months.
 - The query adds the ids the view carries (`customer.id`, `campaign.id`, `ad_group.id`, the keyword's
-  `ad_group_criterion.criterion_id`, `ad_group_ad.ad.id`, `asset_group.id`) and `<resource>.resource_name`.
+  `ad_group_criterion.criterion_id`, `ad_group_ad.ad.id`, `asset_group.id`: those of the view and of its
+  joinable resources, its `attribute_resources` union the resources in its `selectable_with`) and
+  `<resource>.resource_name`. `geographic_view` rows carry `customer.id`, `campaign.id` and `ad_group.id`.
   Columns flatten as in the standard streams (`adGroupCriterion__keyword__text`, `metrics__costMicros`).
-- Key: `customer__id`, the view row's resource name and every segment picked.
+- Key: `customer__id`, the view row's resource name, the ids added and every segment picked.
 - Location segments (`segments.geo_target_airport`, `_canton`, `_city`, `_county`, `_district`, `_metro`,
   `_most_specific_location`, `_postal_code`, `_province`, `_region`, `_state`) come back as resource names
   (`geoTargetConstants/1014221`): each picked one gets the location's name (`geo_target_constant.name`) in a
