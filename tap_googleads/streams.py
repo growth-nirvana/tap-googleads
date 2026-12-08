@@ -633,7 +633,9 @@ class CampaignsStream(ReportsStream):
           campaign_budget.period,
           campaign_budget.status,
           campaign_budget.explicitly_shared,
-          campaign_budget.reference_count
+          campaign_budget.reference_count,
+          campaign_budget.delivery_method,
+          campaign_budget.type
         from
           campaign
         """

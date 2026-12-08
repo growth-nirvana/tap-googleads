@@ -213,6 +213,12 @@
         "null"
       ]
     },
+    "campaignBudget__deliveryMethod": {
+      "type": ["string", "null"]
+    },
+    "campaignBudget__type": {
+      "type": ["string", "null"]
+    },
     "run_id": {
       "type": [
         "integer",
