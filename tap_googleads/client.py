@@ -3,7 +3,9 @@
 from datetime import datetime, timedelta, timezone
 from backports.cached_property import cached_property
 from typing import Any, Dict, Optional
+import json
 import logging
+import re
 import uuid
 
 import requests
@@ -52,6 +54,85 @@ class ResumableAPIError(Exception):
     def __init__(self, message: str, response: requests.Response) -> None:
         super().__init__(message)
         self.response = response
+
+
+# A request the tap gave up on is logged as one line, "REQUEST FAILED {json}" (the runner's
+# connector reads it: aria-singer-taps singer_connector/errors.py request_failure): which request
+# (stream, customer, dates) and what Google returned (HTTP status, gRPC status, and its error code,
+# e.g. authorizationError.USER_PERMISSION_DENIED). Never a token, the query or a record value.
+REQUEST_FAILED_MARKER = "REQUEST FAILED"
+_CUSTOMER_IN_URL = re.compile(r"/customers/(\d+)")
+_REASON = re.compile(r"[A-Za-z0-9_.]{1,80}")
+_GRPC_STATUS = re.compile(r"[A-Z_]{1,40}")
+
+
+def google_error(response: Optional[requests.Response]) -> Dict[str, Any]:
+    """Google's error body ({"error": {...}}; searchStream sends it in a list), else {}."""
+    if response is None:
+        return {}
+    try:
+        body = response.json()
+    except Exception:
+        return {}
+    if isinstance(body, list):
+        body = body[0] if body else {}
+    error = body.get("error") if isinstance(body, dict) else None
+    return error if isinstance(error, dict) else {}
+
+
+def google_error_code(error: Dict[str, Any]) -> Optional[str]:
+    """The first Google Ads error code in the error's details, as <family>.<CODE>
+    (errorCode {"authorizationError": "USER_PERMISSION_DENIED"} ->
+    "authorizationError.USER_PERMISSION_DENIED"), else None."""
+    for detail in error.get("details") or []:
+        if not isinstance(detail, dict):
+            continue
+        for item in detail.get("errors") or []:
+            code = item.get("errorCode") if isinstance(item, dict) else None
+            if not isinstance(code, dict):
+                continue
+            for family, value in code.items():
+                if isinstance(value, str):
+                    reason = f"{family}.{value}"
+                    if _REASON.fullmatch(reason):
+                        return reason
+    return None
+
+
+def request_failure(
+    response: Optional[requests.Response],
+    *,
+    stream: str,
+    customer_id: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    attempts: Optional[int] = None,
+) -> Dict[str, Any]:
+    """The REQUEST FAILED fields for a failed response: tap, stream, account_id (the customer the
+    request was for: its URL's, else the given one), start_date / end_date, status, grpc_status,
+    reason (Google's error code) and attempts; only those known."""
+    found: Dict[str, Any] = {"tap": "tap-googleads", "stream": stream}
+    url = getattr(getattr(response, "request", None), "url", None) or getattr(response, "url", None) or ""
+    match = _CUSTOMER_IN_URL.search(str(url))
+    account = match.group(1) if match else (_sanitise_customer_id(str(customer_id)) if customer_id else None)
+    if account and account.isdigit():
+        found["account_id"] = account
+    if start_date and end_date:
+        found["start_date"] = start_date
+        found["end_date"] = end_date
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int):
+        found["status"] = status
+    error = google_error(response)
+    grpc_status = error.get("status")
+    if isinstance(grpc_status, str) and _GRPC_STATUS.fullmatch(grpc_status):
+        found["grpc_status"] = grpc_status
+    reason = google_error_code(error)
+    if reason:
+        found["reason"] = reason
+    if attempts:
+        found["attempts"] = attempts
+    return found
 
 
 class GoogleAdsStream(RESTStream):
@@ -448,6 +529,79 @@ class GoogleAdsStream(RESTStream):
                 return None
         return None
 
+    # The request being sent and how many times it has been (retries send the same one again).
+    _sending: Any = None
+    _sends: int = 0
+
+    def _request(self, prepared_request, context):
+        """Send the request; a failed response stays on the error (response, attempts) for its
+        REQUEST FAILED line."""
+        if prepared_request is not self._sending:
+            self._sending, self._sends = prepared_request, 0
+        self._sends += 1
+        try:
+            return super()._request(prepared_request, context)
+        except Exception as exc:
+            if not hasattr(exc, "attempts"):
+                try:
+                    exc.attempts = self._sends  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            raise
+
+    def validate_response(self, response: requests.Response) -> None:
+        """As the SDK's, with the failed response kept on the error it raises."""
+        try:
+            super().validate_response(response)
+        except Exception as exc:
+            if getattr(exc, "response", None) is None:
+                try:
+                    exc.response = response  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            raise
+
+    def request_failure_handled(self, exc: BaseException) -> bool:
+        """Whether this stream carries on past this failed request (no REQUEST FAILED line: the
+        run doesn't fail on it). ResumableAPIError is always handled (get_records logs it)."""
+        return isinstance(exc, ResumableAPIError)
+
+    def request_dates(self) -> Optional[tuple]:
+        """The (first, last) day the current query asks for (ISO), when it is a dated query."""
+        try:
+            query = self.current_query()
+        except Exception:
+            return None
+        pairs = (
+            ("start_date", "end_date"),
+            ("week_start_date", "week_end_date"),
+            ("month_start_date", "month_end_date"),
+        )
+        for lower, upper in pairs:
+            try:
+                first, last = getattr(self, lower), getattr(self, upper)
+            except Exception:
+                continue
+            if isinstance(first, str) and isinstance(last, str) and first in query and last in query:
+                return first.strip("'"), last.strip("'")
+        return None
+
+    def log_request_failure(self, exc: BaseException, context: Optional[dict]) -> None:
+        """One REQUEST FAILED line for a request the run fails on."""
+        response = getattr(exc, "response", None)
+        if response is None or self.request_failure_handled(exc):
+            return
+        dates = self.request_dates() or (None, None)
+        detail = request_failure(
+            response,
+            stream=self.name,
+            customer_id=(context or {}).get("customer_id"),
+            start_date=dates[0],
+            end_date=dates[1],
+            attempts=getattr(exc, "attempts", None),
+        )
+        self.logger.error("%s %s", REQUEST_FAILED_MARKER, json.dumps(detail))
+
     def request_records(self, context):
         """Request records, with the request described at DEBUG (never its secrets)."""
         if self.logger.isEnabledFor(logging.DEBUG):
@@ -467,9 +621,10 @@ class GoogleAdsStream(RESTStream):
                 except NotImplementedError:
                     pass
         try:
-            return super().request_records(context)
+            yield from super().request_records(context)
         except Exception as e:
             self.logger.error("Request failed for stream %s: %s", self.name, str(e))
+            self.log_request_failure(e, context)
             raise
 
 

@@ -144,6 +144,17 @@ Also set in by default in your [Matatika](https://www.matatika.com/) workspace e
 
 ### Source Authentication and Authorization
 
+### Failed requests
+
+A request the run fails on (Google refused it, or it still failed after its retries) logs one line
+before the tap stops, `REQUEST FAILED {json}`, with only these fields: `tap`, `stream`,
+`account_id` (the customer id, digits), `start_date` / `end_date` (dated queries), `status` (HTTP),
+`grpc_status` (`PERMISSION_DENIED`), `reason` (Google's first error code as `<family>.<CODE>`:
+`authorizationError.USER_PERMISSION_DENIED`, `authorizationError.CUSTOMER_NOT_ENABLED`,
+`customerError.CUSTOMER_NOT_ACTIVE`, `queryError.<CODE>`) and `attempts`. Never a token, the query or
+a record value. Requests the tap carries on past log none: the customer hierarchy listing, a click view
+report a customer can't open, and a custom report whose query Google refuses (400).
+
 ## Usage
 
 You can easily run `tap-googleads` by itself or in a pipeline using [Meltano](https://meltano.com/).
