@@ -413,6 +413,14 @@ class CustomReportStream(ReportsStream):
             print(f"{FAILED_MARKER} {self.name} customer {customer}: {why}", file=sys.stderr, flush=True)
             self.logger.error("%s: Google refused the report's query for customer %s: %s", self.name, customer, why)
 
+    def request_failure_handled(self, exc: BaseException) -> bool:
+        # A refused report query (400) is the report's: _report_records notes it and the run goes on.
+        # A location-name query (search) is not.
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status == HTTPStatus.BAD_REQUEST and self._query_override is None:
+            return True
+        return super().request_failure_handled(exc)
+
     def validate_response(self, response: requests.Response) -> None:
         if response.status_code == HTTPStatus.BAD_REQUEST:
             error = FatalAPIError(self.response_error_message(response))

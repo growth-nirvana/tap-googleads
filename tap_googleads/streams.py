@@ -315,6 +315,10 @@ class CustomerHierarchyStream(GoogleAdsStream):
 
     seen_customer_ids = set()
 
+    def request_failure_handled(self, exc):
+        # get_records logs a customer it can't list and goes on to the next.
+        return True
+
     def validate_response(self, response):
         if response.status_code == HTTPStatus.FORBIDDEN:
             msg = self.response_error_message(response)
@@ -498,6 +502,10 @@ class ClickViewReportStream(ReportsStream):
             self.logger.info("%s: starting at %s, the oldest day click_view keeps, not %s", self.name, oldest, start)
             start = oldest
         return [start + datetime.timedelta(days=i) for i in range((end - start).days + 1)]
+
+    def request_dates(self):
+        day = getattr(self, "date", None)
+        return (day.isoformat(), day.isoformat()) if day else None
 
     def request_records(self, context):
         for self.date in self.days(context):
