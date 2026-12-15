@@ -507,17 +507,29 @@ class ClickViewReportStream(ReportsStream):
         day = getattr(self, "date", None)
         return (day.isoformat(), day.isoformat()) if day else None
 
-    def request_records(self, context):
-        for self.date in self.days(context):
-            records = list(super().request_records(context))
+    # One query per day, the days in order: the rows are sorted by date within a customer (one
+    # state partition each). So each STATE the SDK writes (every 10,000 rows) carries the day
+    # reached as the bookmark, not a "not resumable" progress marker: the runner commits what
+    # loaded up to it, and a run that dies resumes from that day. Not checked: a run's first day
+    # (its window less the overlap) is earlier than the bookmark it starts from.
+    is_sorted = True
+    check_sorted = False
 
-            if not records:
+    def request_records(self, context):
+        """Each day's rows as its pages arrive, never a day held in memory: a busy account sends
+        ~600k click rows a day (UIDE 2026-09-18), and holding them took the tap past 3.5 GB (run
+        f777aeb4, killed at the job's 4 GB)."""
+        for self.date in self.days(context):
+            sent = False
+            for record in super().request_records(context):
+                sent = True
+                yield record
+
+            if not sent:
                 self._increment_stream_state(
                     {"date": self.date.isoformat()},
                     context=context,
                 )
-
-            yield from records
 
     def validate_response(self, response):
         if response.status_code == HTTPStatus.FORBIDDEN:
