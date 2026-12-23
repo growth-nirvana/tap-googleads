@@ -2170,6 +2170,12 @@ class AdReportStream(ReportsStream):
             metrics.conversions_value,
             metrics.cost_micros,
             metrics.impressions,
+            metrics.video_quartile_p100_rate,
+            metrics.video_quartile_p75_rate,
+            metrics.video_quartile_p50_rate,
+            metrics.video_quartile_p25_rate,
+            metrics.video_trueview_view_rate,
+            metrics.video_trueview_views,
             metrics.view_through_conversions,
             segments.date
         FROM
